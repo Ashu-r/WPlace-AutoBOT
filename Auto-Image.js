@@ -1082,6 +1082,7 @@
   resizeSettings: null,
   originalImage: null,
   resizeIgnoreMask: null,
+  plottingMode: "topToBottom",
   // Notification prefs and runtime bookkeeping
   notificationsEnabled: CONFIG.NOTIFICATIONS.ENABLED,
   notifyOnChargesReached: CONFIG.NOTIFICATIONS.ON_CHARGES_REACHED,
@@ -5000,6 +5001,34 @@
               </select>
           </div>
         </div>
+        
+        <div style="margin-bottom: 25px;">
+          <label style="display: block; margin-bottom: 12px; color: white; font-weight: 500; font-size: 16px; display: flex; align-items: center; gap: 8px;">
+            <i class="fas fa-sort-amount-down" style="color: #a29bfe; font-size: 16px;"></i>
+            Plotting Mode
+          </label>
+          <div style="background: rgba(255,255,255,0.1); border-radius: 12px; padding: 18px; border: 1px solid rgba(255,255,255,0.1);">
+            <select id="plottingModeSelect" style="
+              width: 100%;
+              padding: 12px 16px;
+              background: rgba(255,255,255,0.15);
+              color: white;
+              border: 1px solid rgba(255,255,255,0.2);
+              border-radius: 8px;
+              font-size: 14px;
+              outline: none;
+              cursor: pointer;
+              transition: all 0.3s ease;
+              font-family: inherit;
+              box-shadow: 0 3px 10px rgba(0,0,0,0.1);
+            ">
+              <option value="topToBottom" style="background: #2d3748; color: white;">Top to Bottom</option>
+              <option value="bottomToTop" style="background: #2d3748; color: white;">Bottom to Top</option>
+              <option value="edgesFirst" style="background: #2d3748; color: white;">Edges First (Spiral)</option>
+              <option value="random" style="background: #2d3748; color: white;">Random</option>
+            </select>
+          </div>
+        </div>
 
         <div style="border-top: 1px solid rgba(255,255,255,0.1); padding-top: 20px; margin-top: 10px;">
              <button id="applySettingsBtn" style="
@@ -7056,6 +7085,52 @@
     const { x: startX, y: startY } = state.startPosition
     const { x: regionX, y: regionY } = state.region
 
+    const getPixelOrder = () => {
+      const order = [];
+      const eligiblePixels = [];
+      for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+              const idx = (y * width + x) * 4;
+              const alpha = pixels[idx + 3];
+              const tThresh2 = state.customTransparencyThreshold || CONFIG.TRANSPARENCY_THRESHOLD;
+              if (alpha >= tThresh2) {
+                  eligiblePixels.push({ x, y });
+              }
+          }
+      }
+
+      switch (state.plottingMode) {
+          case 'bottomToTop':
+              return eligiblePixels.reverse();
+          case 'edgesFirst':
+              let top = 0, bottom = height - 1, left = 0, right = width - 1;
+              while (top <= bottom && left <= right) {
+                  for (let i = left; i <= right; i++) order.push({ x: i, y: top });
+                  top++;
+                  for (let i = top; i <= bottom; i++) order.push({ x: right, y: i });
+                  right--;
+                  if (top <= bottom) {
+                      for (let i = right; i >= left; i--) order.push({ x: i, y: bottom });
+                      bottom--;
+                  }
+                  if (left <= right) {
+                      for (let i = bottom; i >= top; i--) order.push({ x: left, y: i });
+                      left++;
+                  }
+              }
+              return order;
+          case 'random':
+              for (let i = eligiblePixels.length - 1; i > 0; i--) {
+                  const j = Math.floor(Math.random() * (i + 1));
+                  [eligiblePixels[i], eligiblePixels[j]] = [eligiblePixels[j], eligiblePixels[i]];
+              }
+              return eligiblePixels;
+          case 'topToBottom':
+          default:
+              return eligiblePixels;
+      }
+    };
+
     const tThresh2 = state.customTransparencyThreshold || CONFIG.TRANSPARENCY_THRESHOLD;
     const isEligibleAt = (x, y) => {
       const idx = (y * width + x) * 4;
@@ -7079,150 +7154,76 @@
     }
     if (!foundStart) { startRow = height; startCol = 0; }
 
+    const pixelOrder = getPixelOrder();
     let pixelBatch = null;
     let skippedPixels = { transparent: 0, white: 0, alreadyPainted: 0 };
 
     try {
-      outerLoop: for (let y = startRow; y < height; y++) {
-        for (let x = y === startRow ? startCol : 0; x < width; x++) {
-          if (state.stopFlag) {
-            if (pixelBatch && pixelBatch.pixels.length > 0) {
-              console.log(`🎯 Sending final batch before stop with ${pixelBatch.pixels.length} pixels`);
-              const success = await sendBatchWithRetry(pixelBatch.pixels, pixelBatch.regionX, pixelBatch.regionY);
-              if (success) {
-                pixelBatch.pixels.forEach(() => { state.paintedPixels++; });
-                state.currentCharges -= pixelBatch.pixels.length;
-                updateStats();
-              }
-            }
-            state.lastPosition = { x, y }
-            updateUI("paintingPaused", "warning", { x, y })
-            break outerLoop
-          }
-
-          
-          const idx = (y * width + x) * 4
-          const r = pixels[idx]
-          const g = pixels[idx + 1]
-          const b = pixels[idx + 2]
-          const alpha = pixels[idx + 3]
-
-          const tThresh2 = state.customTransparencyThreshold || CONFIG.TRANSPARENCY_THRESHOLD;
-          if (alpha < tThresh2 || (!state.paintWhitePixels && Utils.isWhitePixel(r, g, b))) {
-            if (alpha < tThresh2) {
-              skippedPixels.transparent++;
-            } else {
-              skippedPixels.white++;
-            }
-            continue;
-          }
-
-          let targetRgb;
-          if (Utils.isWhitePixel(r, g, b)) {
-            targetRgb = [255, 255, 255];
-          } else {
-            targetRgb = Utils.findClosestPaletteColor(r, g, b, state.activeColorPalette);
-          }
-
-          const colorId = findClosestColor([r, g, b], state.availableColors);
-
-          let absX = startX + x;
-          let absY = startY + y;
-
-          let adderX = Math.floor(absX / 1000);
-          let adderY = Math.floor(absY / 1000);
-          let pixelX = absX % 1000;
-          let pixelY = absY % 1000;
-
-          if (!pixelBatch ||
-            pixelBatch.regionX !== regionX + adderX ||
-            pixelBatch.regionY !== regionY + adderY) {
-
-            if (pixelBatch && pixelBatch.pixels.length > 0) {
-              console.log(`🌍 Sending region-change batch with ${pixelBatch.pixels.length} pixels (switching to region ${regionX + adderX},${regionY + adderY})`);
-              const success = await sendBatchWithRetry(pixelBatch.pixels, pixelBatch.regionX, pixelBatch.regionY);
-              
-              if (success) {
-                pixelBatch.pixels.forEach((p) => { 
-                  state.paintedPixels++;
-                  // Mark pixel as painted in map
-                  Utils.markPixelPainted(p.x, p.y, pixelBatch.regionX, pixelBatch.regionY);
-                });
-                state.currentCharges -= pixelBatch.pixels.length;
-                updateUI("paintingProgress", "default", {
-                  painted: state.paintedPixels,
-                  total: state.totalPixels,
-                })
-
-                // Use smart save instead of fixed interval
-                Utils.performSmartSave();
-
-                if (CONFIG.PAINTING_SPEED_ENABLED && state.paintingSpeed > 0 && pixelBatch.pixels.length > 0) {
-                  // paintingSpeed now represents batch size, so add a small delay based on batch size
-                  const batchDelayFactor = Math.max(1, 100 / state.paintingSpeed); // Larger batches = less delay
-                  const totalDelay = Math.max(100, batchDelayFactor * pixelBatch.pixels.length);
-                  await Utils.sleep(totalDelay)
-                }
-                updateStats();
-              } else {
-                // If batch failed after all retries, stop painting to prevent infinite loops
-                console.error(`❌ Batch failed permanently after retries. Stopping painting.`);
-                state.stopFlag = true;
-                break outerLoop;
-              }
-            }
-
-            pixelBatch = {
-              regionX: regionX + adderX,
-              regionY: regionY + adderY,
-              pixels: []
-            };
-          }
-
-          
-          try {
-            const tileRegionX = pixelBatch ? (pixelBatch.regionX) : (regionX + adderX);
-            const tileRegionY = pixelBatch ? (pixelBatch.regionY) : (regionY + adderY);
-            const tileKeyParts = [(regionX + adderX), (regionY + adderY)];
-            const existingColorRGBA = await overlayManager.getTilePixelColor(tileKeyParts[0], tileKeyParts[1], pixelX, pixelY).catch(() => null);
-            if (existingColorRGBA && Array.isArray(existingColorRGBA)) {
-              const [er, eg, eb] = existingColorRGBA;
-              const existingColorId = findClosestColor([er, eg, eb], state.availableColors);
-              // console.log(`pixel at (${pixelX}, ${pixelY}) has color ${existingColorId} it should be ${colorId}`);
-              if (existingColorId === colorId) {
-                skippedPixels.alreadyPainted++;
-                console.log(`Skipped already painted pixel at (${pixelX}, ${pixelY})`);
-                continue; // Skip
-              }
-            }
-          } catch (e) {
-            /* ignore */
-          }
-
-          pixelBatch.pixels.push({
-            x: pixelX,
-            y: pixelY,
-            color: colorId,
-            localX: x,
-            localY: y,
-          });
-
-          // Calculate batch size based on mode (normal/random)
-          const maxBatchSize = calculateBatchSize();
-          if (pixelBatch.pixels.length >= maxBatchSize) {
-            const modeText = state.batchMode === 'random' ? `random (${state.randomBatchMin}-${state.randomBatchMax})` : 'normal';
-            console.log(`📦 Sending batch with ${pixelBatch.pixels.length} pixels (mode: ${modeText}, target: ${maxBatchSize})`);
+      for (const { x, y } of pixelOrder) {
+        if (state.stopFlag) {
+          if (pixelBatch && pixelBatch.pixels.length > 0) {
+            console.log(`🎯 Sending final batch before stop with ${pixelBatch.pixels.length} pixels`);
             const success = await sendBatchWithRetry(pixelBatch.pixels, pixelBatch.regionX, pixelBatch.regionY);
-
             if (success) {
-              pixelBatch.pixels.forEach((pixel) => {
+              pixelBatch.pixels.forEach(() => { state.paintedPixels++; });
+              state.currentCharges -= pixelBatch.pixels.length;
+              updateStats();
+            }
+          }
+          state.lastPosition = { x, y }
+          updateUI("paintingPaused", "warning", { x, y })
+          break
+        }
+
+        
+        const idx = (y * width + x) * 4
+        const r = pixels[idx]
+        const g = pixels[idx + 1]
+        const b = pixels[idx + 2]
+        const alpha = pixels[idx + 3]
+
+        const tThresh2 = state.customTransparencyThreshold || CONFIG.TRANSPARENCY_THRESHOLD;
+        if (alpha < tThresh2 || (!state.paintWhitePixels && Utils.isWhitePixel(r, g, b))) {
+          if (alpha < tThresh2) {
+            skippedPixels.transparent++;
+          } else {
+            skippedPixels.white++;
+          }
+          continue;
+        }
+
+        let targetRgb;
+        if (Utils.isWhitePixel(r, g, b)) {
+          targetRgb = [255, 255, 255];
+        } else {
+          targetRgb = Utils.findClosestPaletteColor(r, g, b, state.activeColorPalette);
+        }
+
+        const colorId = findClosestColor([r, g, b], state.availableColors);
+
+        let absX = startX + x;
+        let absY = startY + y;
+
+        let adderX = Math.floor(absX / 1000);
+        let adderY = Math.floor(absY / 1000);
+        let pixelX = absX % 1000;
+        let pixelY = absY % 1000;
+
+        if (!pixelBatch ||
+          pixelBatch.regionX !== regionX + adderX ||
+          pixelBatch.regionY !== regionY + adderY) {
+
+          if (pixelBatch && pixelBatch.pixels.length > 0) {
+            console.log(`🌍 Sending region-change batch with ${pixelBatch.pixels.length} pixels (switching to region ${regionX + adderX},${regionY + adderY})`);
+            const success = await sendBatchWithRetry(pixelBatch.pixels, pixelBatch.regionX, pixelBatch.regionY);
+            
+            if (success) {
+              pixelBatch.pixels.forEach((p) => { 
                 state.paintedPixels++;
                 // Mark pixel as painted in map
-                Utils.markPixelPainted(pixel.x, pixel.y, pixelBatch.regionX, pixelBatch.regionY);
-              })
-
+                Utils.markPixelPainted(p.x, p.y, pixelBatch.regionX, pixelBatch.regionY);
+              });
               state.currentCharges -= pixelBatch.pixels.length;
-              updateStats()
               updateUI("paintingProgress", "default", {
                 painted: state.paintedPixels,
                 total: state.totalPixels,
@@ -7232,56 +7233,130 @@
               Utils.performSmartSave();
 
               if (CONFIG.PAINTING_SPEED_ENABLED && state.paintingSpeed > 0 && pixelBatch.pixels.length > 0) {
-                const delayPerPixel = 1000 / state.paintingSpeed // ms per pixel
-                const totalDelay = Math.max(100, delayPerPixel * pixelBatch.pixels.length) // minimum 100ms
+                // paintingSpeed now represents batch size, so add a small delay based on batch size
+                const batchDelayFactor = Math.max(1, 100 / state.paintingSpeed); // Larger batches = less delay
+                const totalDelay = Math.max(100, batchDelayFactor * pixelBatch.pixels.length);
                 await Utils.sleep(totalDelay)
               }
+              updateStats();
             } else {
               // If batch failed after all retries, stop painting to prevent infinite loops
               console.error(`❌ Batch failed permanently after retries. Stopping painting.`);
               state.stopFlag = true;
-              break outerLoop;
-            }
-
-            pixelBatch.pixels = [];
-          }
-
-          while (state.currentCharges < state.cooldownChargeThreshold && !state.stopFlag) {
-            const { charges, cooldown } = await WPlaceService.getCharges();
-            state.currentCharges = Math.floor(charges);
-            state.cooldown = cooldown;
-
-            if (state.currentCharges >= state.cooldownChargeThreshold) {
-              // Edge-trigger a notification the instant threshold is crossed
-              NotificationManager.maybeNotifyChargesReached(true);
-              updateStats();
               break;
             }
-
-            // Enable save button during cooldown wait
-            saveBtn.disabled = false;
-
-            updateUI("noChargesThreshold", "warning", {
-              time: Utils.formatTime(state.cooldown),
-              threshold: state.cooldownChargeThreshold,
-              current: state.currentCharges
-            });
-            await updateStats();
-            
-            // Allow auto save during cooldown
-            Utils.performSmartSave();
-            
-            await Utils.sleep(state.cooldown);
           }
-          
-          // Disable save button again after exiting wait loop (back to normal painting)
-          if (!state.stopFlag) {
-            saveBtn.disabled = true;
-          }
-          if (state.stopFlag) break outerLoop;
 
+          pixelBatch = {
+            regionX: regionX + adderX,
+            regionY: regionY + adderY,
+            pixels: []
+          };
         }
+
+        
+        try {
+          const tileRegionX = pixelBatch ? (pixelBatch.regionX) : (regionX + adderX);
+          const tileRegionY = pixelBatch ? (pixelBatch.regionY) : (regionY + adderY);
+          const tileKeyParts = [(regionX + adderX), (regionY + adderY)];
+          const existingColorRGBA = await overlayManager.getTilePixelColor(tileKeyParts[0], tileKeyParts[1], pixelX, pixelY).catch(() => null);
+          if (existingColorRGBA && Array.isArray(existingColorRGBA)) {
+            const [er, eg, eb] = existingColorRGBA;
+            const existingColorId = findClosestColor([er, eg, eb], state.availableColors);
+            // console.log(`pixel at (${pixelX}, ${pixelY}) has color ${existingColorId} it should be ${colorId}`);
+            if (existingColorId === colorId) {
+              skippedPixels.alreadyPainted++;
+              console.log(`Skipped already painted pixel at (${pixelX}, ${pixelY})`);
+              continue; // Skip
+            }
+          }
+        } catch (e) {
+          /* ignore */
+        }
+
+        pixelBatch.pixels.push({
+          x: pixelX,
+          y: pixelY,
+          color: colorId,
+          localX: x,
+          localY: y,
+        });
+
+        // Calculate batch size based on mode (normal/random)
+        const maxBatchSize = calculateBatchSize();
+        if (pixelBatch.pixels.length >= maxBatchSize) {
+          const modeText = state.batchMode === 'random' ? `random (${state.randomBatchMin}-${state.randomBatchMax})` : 'normal';
+          console.log(`📦 Sending batch with ${pixelBatch.pixels.length} pixels (mode: ${modeText}, target: ${maxBatchSize})`);
+          const success = await sendBatchWithRetry(pixelBatch.pixels, pixelBatch.regionX, pixelBatch.regionY);
+
+          if (success) {
+            pixelBatch.pixels.forEach((pixel) => {
+              state.paintedPixels++;
+              // Mark pixel as painted in map
+              Utils.markPixelPainted(pixel.x, pixel.y, pixelBatch.regionX, pixelBatch.regionY);
+            })
+
+            state.currentCharges -= pixelBatch.pixels.length;
+            updateStats()
+            updateUI("paintingProgress", "default", {
+              painted: state.paintedPixels,
+              total: state.totalPixels,
+            })
+
+            // Use smart save instead of fixed interval
+            Utils.performSmartSave();
+
+            if (CONFIG.PAINTING_SPEED_ENABLED && state.paintingSpeed > 0 && pixelBatch.pixels.length > 0) {
+              const delayPerPixel = 1000 / state.paintingSpeed // ms per pixel
+              const totalDelay = Math.max(100, delayPerPixel * pixelBatch.pixels.length) // minimum 100ms
+              await Utils.sleep(totalDelay)
+            }
+          } else {
+            // If batch failed after all retries, stop painting to prevent infinite loops
+            console.error(`❌ Batch failed permanently after retries. Stopping painting.`);
+            state.stopFlag = true;
+            break;
+          }
+
+          pixelBatch.pixels = [];
+        }
+
+        while (state.currentCharges < state.cooldownChargeThreshold && !state.stopFlag) {
+          const { charges, cooldown } = await WPlaceService.getCharges();
+          state.currentCharges = Math.floor(charges);
+          state.cooldown = cooldown;
+
+          if (state.currentCharges >= state.cooldownChargeThreshold) {
+            // Edge-trigger a notification the instant threshold is crossed
+            NotificationManager.maybeNotifyChargesReached(true);
+            updateStats();
+            break;
+          }
+
+          // Enable save button during cooldown wait
+          saveBtn.disabled = false;
+
+          updateUI("noChargesThreshold", "warning", {
+            time: Utils.formatTime(state.cooldown),
+            threshold: state.cooldownChargeThreshold,
+            current: state.currentCharges
+          });
+          await updateStats();
+          
+          // Allow auto save during cooldown
+          Utils.performSmartSave();
+          
+          await Utils.sleep(state.cooldown);
+        }
+        
+        // Disable save button again after exiting wait loop (back to normal painting)
+        if (!state.stopFlag) {
+          saveBtn.disabled = true;
+        }
+        if (state.stopFlag) break;
+
       }
+      
 
       if (pixelBatch && pixelBatch.pixels.length > 0 && !state.stopFlag) {
         console.log(`🏁 Sending final batch with ${pixelBatch.pixels.length} pixels`);
@@ -7512,6 +7587,7 @@
   resizeIgnoreMask: (state.resizeIgnoreMask && state.resizeSettings && state.resizeSettings.width * state.resizeSettings.height === state.resizeIgnoreMask.length)
     ? { w: state.resizeSettings.width, h: state.resizeSettings.height, data: btoa(String.fromCharCode(...state.resizeIgnoreMask)) }
     : null,
+  plottingMode: state.plottingMode,
         // Notifications
         notificationsEnabled: state.notificationsEnabled,
         notifyOnChargesReached: state.notifyOnChargesReached,
@@ -7642,6 +7718,13 @@
       if (notifIntervalInput) notifIntervalInput.value = state.notificationIntervalMinutes;
       NotificationManager.resetEdgeTracking();
 
+      if (settings.plottingMode) {
+        state.plottingMode = settings.plottingMode;
+        const plottingModeSelect = document.getElementById('plottingModeSelect');
+        if (plottingModeSelect) {
+          plottingModeSelect.value = state.plottingMode;
+        }
+      }
     } catch (e) {
       console.warn("Could not load bot settings:", e);
     }
